@@ -167,4 +167,4 @@
 | 契约检查器 | https://github.com/yin-kang83/llm-api-contract |
 | 报告 DOI | https://doi.org/10.5281/zenodo.24269158 |
 
-> 边界：72 0次样本为单 provider、单版本、temperature=0 的一次运行；不构成模型能力排名。
+> 边界：720 次样本为单 provider、单版本、temperature=0 的一次运行；不构成模型能力排名。
