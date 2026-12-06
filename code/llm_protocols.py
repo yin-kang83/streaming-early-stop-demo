@@ -43,7 +43,12 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA_ROOT = ROOT / "data"
 ARCHIVE_DIR = DATA_ROOT / "private-archive-not-included"
 DEFAULT_RAW = ARCHIVE_DIR / "protocol_archive.jsonl"
-KEY_FILE = Path(os.environ.get("DEEPSEEK_API_KEY_FILE", ""))
+#: API key 密钥文件路径。
+#: 未设置环境变量时必须是 None —— Path("") 等于当前目录，
+#: .exists() 恒为真，于是 read_text 直接去读目录，抛 PermissionError。
+_KEY_FILE_ENV = os.environ.get("DEEPSEEK_API_KEY_FILE", "").strip()
+KEY_FILE = Path(_KEY_FILE_ENV) if _KEY_FILE_ENV else None
+
 RESULTS_JSON = DATA_ROOT / "g5_summary.json"
 PUBLIC = DATA_ROOT
 
@@ -63,6 +68,12 @@ GSM_COUNT = 20
 MATH_COUNT = 20
 API_BUDGET = 120
 
+#: 判题用的 step-structured system instruction。
+#: 这是内部评测 prompt，**不随本发布分发**（见 data/g5_summary.json 的 prompt_template 字段：
+#: "a fixed step-structured system instruction (not included in this release)"）。
+#: 此处显式置 None，让 compare 早失败并说清楚，而不是跑到一半抛 NameError。
+STEP_JSON_SYSTEM_PROMPT: str | None = None
+
 # 协议 → 请求模型名（记录 requested/returned；映射依据官方文档，见 the protocol notes）
 PROTOCOL_MODELS = {
     "chat": "deepseek-chat",  # 现有生产路径（历史实验口径）
@@ -80,8 +91,12 @@ def _sha256_text(text: str) -> str:
 
 
 def _read_key() -> str:
-    if not KEY_FILE.exists():
-        raise SystemExit(f"缺少 API key：{KEY_FILE}")
+    if KEY_FILE is None:
+        raise SystemExit(
+            "缺少 API key：请设置环境变量 DEEPSEEK_API_KEY_FILE 指向密钥文件"
+        )
+    if not KEY_FILE.is_file():
+        raise SystemExit(f"缺少 API key：{KEY_FILE}（不是文件）")
     return KEY_FILE.read_text(encoding="utf-8").strip()
 
 
@@ -591,6 +606,14 @@ def _aggregate(records: Sequence[Mapping[str, Any]], protocol: str) -> dict[str,
 
 def compare_command(args: argparse.Namespace) -> int:
     """40 题 × 3 协议（默认 API 120 ≤120；raw 写 a private archive）。"""
+    system = STEP_JSON_SYSTEM_PROMPT
+    if not system:
+        raise SystemExit(
+            "STEP_JSON_SYSTEM_PROMPT 未随本发布分发（详见 data/g5_summary.json 的 "
+            "prompt_template 字段）。compare 子命令依赖该内部判题 prompt，本发布不提供；"
+            "同时它还需要兄弟仓 local_engine / author_engine 的语料模块（本仓不含）。"
+            "可运行 self-check 做 0 API 自检。"
+        )
     from local_engine.corpus import coverage_baseline as cb  # 复用覆盖评测 v2 prompt（同一 prompt 跨协议）
 
     protocol_list = args.protocols.split(",")
@@ -600,7 +623,6 @@ def compare_command(args: argparse.Namespace) -> int:
     if planned > budget:
         raise SystemExit(f"计划调用 {planned} 超出预算 {budget}（失败即停）")
     builder = _load_build()
-    system = STEP_JSON_SYSTEM_PROMPT
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     raw_path = Path(args.raw)
     records: list[dict[str, Any]] = []
@@ -703,6 +725,18 @@ def compare_command(args: argparse.Namespace) -> int:
 
 def self_check_command(args: argparse.Namespace) -> int:
     del args
+    # 自检不发起任何 API 调用，但请求构造里带 Authorization / x-api-key 头，
+    # 所以这里临时用占位 key —— 否则「0 API 自检」反而要求一个真实密钥文件。
+    global _read_key
+    original_read_key = _read_key
+    _read_key = lambda: "self-check-placeholder"
+    try:
+        return _self_check()
+    finally:
+        _read_key = original_read_key
+
+
+def _self_check() -> int:
     checks = 0
     for protocol in ("chat", "responses", "anthropic"):
         req = build_request(protocol, "system", "user")

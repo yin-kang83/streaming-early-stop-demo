@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import socket
 import sys
@@ -19,10 +20,53 @@ sys.path.insert(0, str(ROOT / "code"))
 
 import llm_protocols as llm  # noqa: E402
 
+#: autouse fixture 会把 _read_key 替换成假值；这里保留真实实现，供守卫用例直接调用。
+REAL_READ_KEY = llm._read_key
+
+
 
 @pytest.fixture(autouse=True)
 def _fake_key(monkeypatch):
     monkeypatch.setattr(llm, "_read_key", lambda: "fake")
+
+
+def test_key_file_is_none_when_env_var_unset(monkeypatch):
+    """环境变量没设时 KEY_FILE 必须是 None —— Path("") 等于当前目录。"""
+    monkeypatch.delenv("DEEPSEEK_API_KEY_FILE", raising=False)
+    import importlib
+    try:
+        reloaded = importlib.reload(llm)
+        assert reloaded.KEY_FILE is None
+    finally:
+        importlib.reload(llm)
+
+
+def test_read_key_without_env_gives_actionable_error(monkeypatch):
+    """没有 key 时要给出可操作提示，不能抛 PermissionError。"""
+    monkeypatch.setattr(llm, "KEY_FILE", None)
+    with pytest.raises(SystemExit) as excinfo:
+        REAL_READ_KEY()
+    assert "DEEPSEEK_API_KEY_FILE" in str(excinfo.value)
+
+
+def test_read_key_rejects_a_directory(monkeypatch, tmp_path):
+    """KEY_FILE 指向目录时必须明确报错，不能去 read_text 一个目录。"""
+    monkeypatch.setattr(llm, "KEY_FILE", tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        REAL_READ_KEY()
+    assert "不是文件" in str(excinfo.value)
+
+
+def test_compare_command_fails_fast_without_the_released_prompt(monkeypatch):
+    """STEP_JSON_SYSTEM_PROMPT 未随发布分发，compare 必须早失败并说清楚，而不是 NameError。"""
+    monkeypatch.setattr(llm, "STEP_JSON_SYSTEM_PROMPT", None)
+    args = argparse.Namespace(protocols="chat", seed=llm.COMPARE_SEED,
+                              budget=120, raw="raw.jsonl")
+    with pytest.raises(SystemExit) as excinfo:
+        llm.compare_command(args)
+    message = str(excinfo.value)
+    assert "STEP_JSON_SYSTEM_PROMPT" in message
+    assert "self-check" in message
 
 
 # ---------------------------------------------------------------------------
