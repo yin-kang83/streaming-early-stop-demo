@@ -10,9 +10,12 @@ Scans **all files** (text + PDF text) and FAILs on:
   5. personal email addresses (official DeepSeek feedback address excluded)
   6. complete prompt / raw output / problem-statement / raw dataset signatures
   7. internal toolchain paths (tools/, eval/, scripts/, docs/, var/; only code/ and tests/ allowed)
-  8. missing required files / MANIFEST SHA256 mismatch / license files / small-sample caveat / real DOI
+  8. missing required files / MANIFEST SHA256 mismatch / license files / small-sample caveat / undeclared real DOI
 
 It prints only category counts and file names, never the matched sensitive values.
+Real Zenodo DOIs are only allowed when declared in MANIFEST.json (doi / concept_doi);
+MANIFEST hashes are computed on canonical content (CRLF -> LF for text, raw
+bytes for binaries), so they do not depend on the checkout line-ending settings.
 Usage:
   python tools/check_public_release.py
   python tools/check_public_release.py --json
@@ -49,9 +52,11 @@ _INTERNAL = _dec([
     "6LSi5Yqh5pm66IO95L2T", "dGF4LWxhdy1kYXRh", "ZHNoLW1lbW9yeQ==",
     "b250b2xvZ3ktbGFi", "ZGVlcHNlZWstaGFybmVzcw==", "azEyLW1hcHBlcg==",
 ])
+# Generic descriptors ("customer data" style wording used in boundary
+# statements) are not customer names and are intentionally not listed here.
 _CUSTOMERS = _dec([
-    "5a6i5oi36LWE5paZ", "5a6i5oi35pWw5o2u", "5bq3576O", "542Q5a2Q5bKb",
-    "55Ge5bm4", "6LSi56iO5pWZ6L6F", "5aKe5YC856iO5rOV", "5Zyf5Zyw5aKe5YC856iO",
+    "5bq3576O", "542Q5a2Q5bKb", "55Ge5bm4",
+    "6LSi56iO5pWZ6L6F", "5aKe5YC856iO5rOV", "5Zyf5Zyw5aKe5YC856iO",
 ])
 _PRIVATE_FRAG = _dec([
     "ZHNoLXByaXZhdGUtc3RvcmU=", "X2tleXM=", "YXJtX2Ffc3RyZWFt", "c3RyZWFtaW5nX3ZlcmlmeS9hcm1f",
@@ -73,16 +78,50 @@ _PROMPT_RAW = re.compile(
     "|".join(re.escape(x) for x in _PRIVATE_FRAG), re.I)
 _TOOL_PATH = re.compile(r"(?i)(^|[\s\"'`(])(?:eval|scripts|docs|var)/")
 _DOI = re.compile(r"(?i)10\.\d{4,9}/zenodo\.\d+")
+_BINARY_SUFFIXES = {".zip", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+                     ".gz", ".bz2", ".xz", ".7z", ".rar", ".tar", ".so",
+                     ".dll", ".exe", ".bin", ".mp3", ".mp4", ".wav",
+                     ".woff", ".woff2", ".ttf", ".otf", ".parquet", ".pkl", ".npy"}
 _SMALL = re.compile(r"(?i)small[- ]sample|小样本|single[- ]model|单模型")
 _MIT = re.compile(r"(?i)\bMIT\b")
 _CC = re.compile(r"(?i)\bCC BY 4\.0\b")
 
+def _is_binary(p: Path, data: bytes) -> bool:
+    return p.suffix.lower() in _BINARY_SUFFIXES or b"\x00" in data[:8192]
+
+
 def sha256_file(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    """SHA256 of the canonical content of *p*.
+
+    Text files are hashed after CRLF -> LF normalisation, so the digest matches
+    the committed blob on every platform; binary files are hashed byte-for-byte.
+    """
+    data = p.read_bytes()
+    if _is_binary(p, data):
+        return hashlib.sha256(data).hexdigest()
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _allowed_dois(root: Path) -> frozenset[str]:
+    """DOIs declared by MANIFEST.json (doi / concept_doi), lower-cased.
+
+    These are the only real DOIs this published package may legitimately cite;
+    every other 10.xxxx/zenodo.NNN is still a violation. The set comes from the
+    manifest content itself (MANIFEST.json is skipped by the scan).
+    """
+    out: set[str] = set()
+    mp = root / "MANIFEST.json"
+    try:
+        m = json.loads(mp.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    if not isinstance(m, dict):
+        return frozenset()
+    for key in ("doi", "concept_doi"):
+        v = m.get(key)
+        if isinstance(v, str) and _DOI.fullmatch(v.strip()):
+            out.add(v.strip().lower())
+    return frozenset(out)
 
 def read_text(p: Path) -> str:
     if p.suffix.lower() == ".pdf":
@@ -97,7 +136,7 @@ def read_text(p: Path) -> str:
         return "\n".join((x.extract_text() or "") for x in pypdf.PdfReader(str(p)).pages)
     return p.read_text(encoding="utf-8", errors="ignore")
 
-def scan(text: str) -> dict[str, int]:
+def scan(text: str, allowed_dois: frozenset[str] = frozenset()) -> dict[str, int]:
     return {
         "internal_names": len(_INTERNAL_RE.findall(text)),
         "local_paths": len(_LOCAL_PATH.findall(text)),
@@ -106,7 +145,7 @@ def scan(text: str) -> dict[str, int]:
         "emails": len(_EMAIL.findall(text)),
         "prompt_raw": len(_PROMPT_RAW.findall(text)),
         "internal_tool_paths": len(_TOOL_PATH.findall(text)),
-        "real_doi": len(_DOI.findall(text)),
+        "real_doi": sum(1 for m in _DOI.findall(text) if m.lower() not in allowed_dois),
     }
 
 def run(root: Path) -> int:
@@ -123,6 +162,7 @@ def run(root: Path) -> int:
         checks.append({"id": cid, "status": "PASS" if ok else "FAIL", "count": count, "detail": detail})
     missing = [x for x in REQUIRED if x not in rels]
     add("required_files", not missing, len(missing), f"missing={missing}" if missing else "all present")
+    allowed_dois = _allowed_dois(root)
     counts = dict(internal_names=0, local_paths=0, customer_names=0, secrets=0, emails=0,
                   prompt_raw=0, internal_tool_paths=0, real_doi=0)
     scanned = 0
@@ -143,7 +183,7 @@ def run(root: Path) -> int:
         else:
             text = read_text(p)
         scanned += 1
-        for k, v in scan(text).items():
+        for k, v in scan(text, allowed_dois).items():
             counts[k] += v
     add("no_internal_names", counts["internal_names"] == 0, counts["internal_names"])
     add("no_local_paths", counts["local_paths"] == 0, counts["local_paths"])
@@ -152,7 +192,8 @@ def run(root: Path) -> int:
     add("no_personal_emails", counts["emails"] == 0, counts["emails"], "official DeepSeek address allowed; package should not need it")
     add("no_prompt_raw_question", counts["prompt_raw"] == 0, counts["prompt_raw"])
     add("no_internal_tool_paths", counts["internal_tool_paths"] == 0, counts["internal_tool_paths"])
-    add("no_real_doi", counts["real_doi"] == 0, counts["real_doi"])
+    add("no_real_doi", counts["real_doi"] == 0, counts["real_doi"],
+        f"allowed={len(allowed_dois)} DOI(s) declared in MANIFEST.json")
     add("pdf_text_scanned", not pdf_error, 1 if pdf_error else 0, pdf_error)
     add("all_text_files_scanned", scanned > 0, scanned, f"{scanned} files")
     def ftext(rel: str) -> str:
